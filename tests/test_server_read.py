@@ -1,0 +1,70 @@
+import json
+
+from mcp import Client
+
+from dlpc_mcp.errors import LoginRequired
+from dlpc_mcp.server import build_server
+
+JOB = {"id": 1, "name": "n", "status": "stopped", "cpuCores": 2, "gpuCores": 0, "latestTask": 9, "environs": []}
+
+
+class FakeClient:
+    async def list_jobs(self):
+        return [JOB]
+
+    async def get_job(self, job_id):
+        return JOB
+
+    async def get_task(self, task_id):
+        return {"status": "stopped"}
+
+    async def list_events(self, job_id, limit=10):
+        return [{"status": "대기"}]
+
+
+async def call(server, name, args=None):
+    async with Client(server) as c:
+        return await c.call_tool(name, args or {})
+
+
+async def test_list_servers_returns_summaries():
+    r = await call(build_server(client_factory=FakeClient), "list_servers")
+    assert not r.is_error
+    assert json.loads(r.content[0].text)["servers"][0]["id"] == 1
+
+
+async def test_get_server_includes_task_and_events():
+    r = await call(build_server(client_factory=FakeClient), "get_server", {"server_id": 1})
+    data = json.loads(r.content[0].text)
+    assert set(data) == {"server", "task_status", "events"}
+    assert data["task_status"] == "stopped"
+
+
+async def test_login_required_is_reported_in_korean():
+    def factory():
+        raise LoginRequired()
+
+    r = await call(build_server(client_factory=factory), "list_servers")
+    assert r.is_error
+    assert "login" in r.content[0].text and "로그인" in r.content[0].text
+
+
+async def test_login_resets_cached_client():
+    made, logins = [], []
+
+    def factory():
+        made.append(1)
+        return FakeClient()
+
+    async def login():
+        logins.append(1)
+
+    server = build_server(client_factory=factory, login=login)
+    async with Client(server) as c:
+        await c.call_tool("list_servers", {})
+        await c.call_tool("list_servers", {})
+        assert len(made) == 1
+        r = await c.call_tool("login", {})
+        assert not r.is_error and logins == [1]
+        await c.call_tool("list_servers", {})
+    assert len(made) == 2
