@@ -1,17 +1,20 @@
 import asyncio
+import contextlib
+import dataclasses
 import functools
 from typing import Any, Literal
 
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
-from .api import DlpcClient, summarize
+from .api import FRAMEWORKS, DlpcClient, summarize
 from .auth import login_interactive
-from .errors import DlpcError
+from .errors import DlpcError, NotRunning, UnsupportedServer
+from .jupyter import JupyterClient
 
 
-async def _always(job_id: int) -> bool:
-    return True
+def _jupyter(client, job_id: int) -> JupyterClient:
+    return JupyterClient(client.http, job_id)
 
 
 async def wait_ready(client, job_id: int, wait_seconds: float, ping, interval: float = 5.0) -> dict:
@@ -28,14 +31,47 @@ async def wait_ready(client, job_id: int, wait_seconds: float, ping, interval: f
 
 
 def build_server(client_factory=DlpcClient.from_session, login=login_interactive,
-                 ping=_always, poll_interval: float = 5.0) -> MCPServer:
-    mcp = MCPServer("dlpc", instructions="국민대학교 딥러닝 프라이빗 클라우드(DLPC)의 노트북 서버를 다룹니다.")
+                 ping=None, poll_interval: float = 5.0, jupyter_factory=_jupyter) -> MCPServer:
     state: dict[str, Any] = {}
+    notebooks: dict[int, Any] = {}
+
+    async def close_notebooks() -> None:
+        while notebooks:
+            _, notebook = notebooks.popitem()
+            await notebook.close()
+
+    @contextlib.asynccontextmanager
+    async def lifespan(server):
+        try:
+            yield {}
+        finally:
+            await close_notebooks()
+
+    mcp = MCPServer("dlpc", instructions="국민대학교 딥러닝 프라이빗 클라우드(DLPC)의 노트북 서버를 다룹니다.",
+                    lifespan=lifespan)
 
     def client():
         if "client" not in state:
             state["client"] = client_factory()
         return state["client"]
+
+    def notebook(job_id: int):
+        if job_id not in notebooks:
+            notebooks[job_id] = jupyter_factory(client(), job_id)
+        return notebooks[job_id]
+
+    async def default_ping(job_id: int) -> bool:
+        return await notebook(job_id).ping()
+
+    async def usable(server_id: int) -> tuple[Any, str | None]:
+        """실행 중인 Jupyter Lab 서버인지 확인하고 (클라이언트, 프레임워크)를 돌려준다."""
+        server = summarize(await client().get_job(server_id))
+        if server["status"] != "running":
+            raise NotRunning(f"서버 {server_id}가 꺼져 있거나 준비 중입니다 (상태: {server['status']}).")
+        if server["application"] != "jupyter":
+            raise UnsupportedServer(f"'{server['application']}' 방식 서버의 실행과 파일 작업은 지원하지 않습니다.")
+        family = (server["image"] or "").split(":")[0].split("/")[-1]
+        return notebook(server_id), family if family in FRAMEWORKS else None
 
     def tool(fn):
         @functools.wraps(fn)
@@ -54,6 +90,7 @@ def build_server(client_factory=DlpcClient.from_session, login=login_interactive
     async def login() -> dict[str, Any]:
         """브라우저 창을 열어 DLPC(K-CONNECT)에 직접 로그인합니다. 비밀번호는 저장하지 않습니다."""
         await do_login()
+        await close_notebooks()
         state.pop("client", None)
         return {"logged_in": True}
 
@@ -96,9 +133,48 @@ def build_server(client_factory=DlpcClient.from_session, login=login_interactive
 
     async def waited(server_id: int, wait_seconds: int) -> dict[str, Any]:
         try:
-            return await wait_ready(client(), server_id, wait_seconds, ping, poll_interval)
+            return await wait_ready(client(), server_id, wait_seconds, ping or default_ping, poll_interval)
         except DlpcError as e:
             return {"ready": False, "error": f"요청은 보냈지만 상태 확인에 실패했습니다: {e}"}
+
+    @tool
+    async def run_code(server_id: int, code: str, kernel: str | None = None,
+                       timeout_seconds: int = 300) -> dict[str, Any]:
+        """실행 중인 서버의 커널에서 Python 코드를 실행합니다. 변수는 호출 사이에 유지됩니다.
+        kernel을 비우면 이미지의 프레임워크 커널을 씁니다. 첫 import torch는 수십 초 걸릴 수 있습니다."""
+        notebook_, family = await usable(server_id)
+        return dataclasses.asdict(await notebook_.execute(
+            code, kernel=kernel, framework=family, timeout=timeout_seconds))
+
+    @tool
+    async def run_command(server_id: int, command: str, background: bool = False,
+                          timeout_seconds: int = 300) -> dict[str, Any]:
+        """실행 중인 서버에서 셸 명령(bash)을 실행합니다. 오래 걸리는 학습은 background=true로 실행하세요.
+        그러면 PID와 로그 파일 경로를 바로 돌려주며, 진행 상황은 로그를 읽어 확인합니다.
+        로그 마지막의 'exit code: N'이 성공 여부입니다."""
+        notebook_, family = await usable(server_id)
+        return dataclasses.asdict(await notebook_.run_command(
+            command, background=background, framework=family, timeout=timeout_seconds))
+
+    @tool
+    async def list_files(server_id: int, path: str = "") -> dict[str, Any]:
+        """서버의 파일 목록을 봅니다. 경로는 홈 디렉터리 기준입니다."""
+        notebook_, _ = await usable(server_id)
+        return {"files": await notebook_.list_files(path)}
+
+    @tool
+    async def upload_file(server_id: int, local_path: str, remote_path: str,
+                          overwrite: bool = False) -> dict[str, Any]:
+        """내 컴퓨터의 파일을 서버로 올립니다 (최대 50MB). overwrite=false면 기존 파일을 덮어쓰지 않습니다."""
+        notebook_, _ = await usable(server_id)
+        return await notebook_.upload(local_path, remote_path, overwrite)
+
+    @tool
+    async def download_file(server_id: int, remote_path: str, local_path: str,
+                            overwrite: bool = False) -> dict[str, Any]:
+        """서버의 파일을 내 컴퓨터로 내려받습니다 (최대 50MB). overwrite=false면 기존 파일을 덮어쓰지 않습니다."""
+        notebook_, _ = await usable(server_id)
+        return await notebook_.download(remote_path, local_path, overwrite)
 
     return mcp
 
