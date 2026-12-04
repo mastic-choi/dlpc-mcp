@@ -96,9 +96,14 @@
 - 기본 커널 `python3`에는 `torch`가 없다. `pytorch-2.14.0-cuda13.3-py3.12` 커널에서는 CUDA GPU 연산이 됐다. 첫 `import torch`를 포함한 실행은 약 25초 안팎이 걸렸고, 20초 남짓의 제한으로는 한 번 시간 초과됐다.
 - 커널 목록에는 `bash`, `zsh`도 있다.
 
+### 브라우저 밖 점검 (2026-12-04, `scripts/probe.py`, 서버 4200)
+
+- 저장한 `sessionid`, `csrftoken` 쿠키만으로 `/api/v1` 조회가 된다.
+- `GET /notebook/J{id}/api/status`는 같은 쿠키로 200이다. `GET /notebook/J{id}/lab`을 한 번 부르면 경로가 `/notebook/J{id}/`인 `_xsrf` 쿠키를 받는다.
+- 커널 생성 201, WebSocket(`Cookie`, `Origin` 헤더, 서브프로토콜 없음) 접속, `kernel_info_request` 뒤 `print(1)` 실행, 커널 삭제 204가 된다.
+
 ### 남은 미확인
 
-- 브라우저 밖의 Python 프로그램이 저장한 쿠키만으로 `/api/v1`과 `/notebook/...`에 접근할 수 있는지
 - 로그인 세션의 유효 기간
 - 서버를 껐다 켠 뒤 파일이 남는 위치
 - API로 직접 생성(`POST /job/`), 켜기, 끄기 (웹 화면의 생성과 코드 확인까지만 했다)
