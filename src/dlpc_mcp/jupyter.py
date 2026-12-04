@@ -1,10 +1,13 @@
 """DLPC 노트북 서버(/notebook/J{id})의 Jupyter API."""
 import asyncio
+import base64
 import json
 import re
 import uuid
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal
+from urllib.parse import quote
 
 import httpx
 import websockets
@@ -14,6 +17,8 @@ from .auth import BASE_URL
 from .errors import ApiError, DlpcError, InvalidInput, LoginRequired, NotFound, NotRunning, UnexpectedResponse
 
 MAX_OUTPUT = 20000
+MAX_FILE_BYTES = 50 * 1024 * 1024
+_EXIT = re.compile(r"exit code: (-?\d+)\s*$")
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 
 
@@ -23,6 +28,52 @@ class ExecResult:
     output: str
     truncated: bool
     kernel: str
+
+
+_FOREGROUND = """\
+def _dlpc_run(command):
+    import os, signal, subprocess, sys
+    env = dict(os.environ)
+    env["PATH"] = os.path.dirname(sys.executable) + os.pathsep + env.get("PATH", "")
+    p = subprocess.Popen(["/bin/bash", "-c", command], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, env=env, text=True, errors="replace", start_new_session=True)
+    try:
+        for line in p.stdout:
+            print(line, end="", flush=True)
+        print("\\nexit code:", p.wait())
+    except BaseException:
+        os.killpg(p.pid, signal.SIGKILL)
+        raise
+"""
+
+_BACKGROUND = """\
+def _dlpc_run(command):
+    import os, subprocess, sys, time, uuid
+    env = dict(os.environ)
+    env["PATH"] = os.path.dirname(sys.executable) + os.pathsep + env.get("PATH", "")
+    folder = os.path.expanduser("~/.dlpc-mcp/logs")
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + uuid.uuid4().hex[:6] + ".log")
+    script = "(\\n" + command + "\\n)\\necho \\"exit code: $?\\""
+    with open(path, "wb") as log:
+        p = subprocess.Popen(["/bin/bash", "-c", script], stdin=subprocess.DEVNULL, stdout=log,
+                             stderr=subprocess.STDOUT, env=env, start_new_session=True)
+    print("pid:", p.pid)
+    print("log:", path)
+"""
+
+
+def build_command_code(command: str, background: bool) -> str:
+    """셸 명령을 선택한 커널의 Python 환경에서 실행하는 코드를 만든다."""
+    return f"{_BACKGROUND if background else _FOREGROUND}\n_dlpc_run({command!r})\n"
+
+
+def _remote(path: str) -> tuple[str, str]:
+    """홈 기준 원격 경로를 (정리한 경로, URL 경로)로 바꾼다."""
+    parts = [p for p in path.split("/") if p not in ("", ".")]
+    if ".." in parts:
+        raise InvalidInput("원격 경로에는 '..'을 쓸 수 없습니다.")
+    return "/".join(parts), "/".join(["api/contents", *(quote(p, safe="") for p in parts)])
 
 
 class _Output:
@@ -214,6 +265,65 @@ class JupyterClient:
             return status
         output.add("\n[커널 연결이 끊어졌습니다. 코드가 끝까지 실행됐는지 알 수 없습니다]")
         return "error"
+
+    async def run_command(self, command: str, *, background: bool = False, framework: str | None = None,
+                          timeout: float = 300) -> ExecResult:
+        result = await self.execute(build_command_code(command, background), framework=framework, timeout=timeout)
+        if result.status == "ok" and not background:
+            exit_code = _EXIT.search(result.output)
+            if not exit_code or exit_code.group(1) != "0":
+                result.status = "error"
+        return result
+
+    async def list_files(self, path: str = "") -> list[dict]:
+        clean, url = _remote(path)
+        data = await self._json("GET", url)
+        if data.get("type") != "directory":
+            raise InvalidInput(f"디렉터리가 아닙니다: {clean}")
+        return [{k: row.get(k) for k in ("name", "path", "type", "size")} for row in data.get("content") or []]
+
+    async def upload(self, local: Path, remote: str, overwrite: bool = False) -> dict:
+        local = Path(local).expanduser()
+        clean, url = _remote(remote)
+        if not clean:
+            raise InvalidInput("원격 파일 경로를 지정하세요.")
+        if not local.is_file():
+            raise InvalidInput(f"올릴 파일이 없거나 파일이 아닙니다: {local}")
+        if local.stat().st_size > MAX_FILE_BYTES:
+            raise InvalidInput(f"파일이 너무 큽니다 (한도 {MAX_FILE_BYTES}바이트): {local}")
+        if not overwrite:
+            try:
+                await self.request("GET", url, params={"content": "0"})
+            except NotFound:
+                pass
+            else:
+                raise InvalidInput(f"이미 있는 파일입니다. 덮어쓰려면 overwrite=true: {clean}")
+        data = local.read_bytes()
+        await self._refresh_xsrf()
+        await self.request("PUT", url, timeout=300, json={
+            "type": "file", "format": "base64", "content": base64.b64encode(data).decode()})
+        return {"path": clean, "bytes": len(data)}
+
+    async def download(self, remote: str, local: Path, overwrite: bool = False) -> dict:
+        local = Path(local).expanduser()
+        clean, url = _remote(remote)
+        if local.is_dir():
+            raise InvalidInput(f"저장할 위치는 파일 경로여야 합니다: {local}")
+        if local.exists() and not overwrite:
+            raise InvalidInput(f"이미 있는 파일입니다. 덮어쓰려면 overwrite=true: {local}")
+        info = await self._json("GET", url, params={"content": "0"})
+        if info.get("type") == "directory":
+            raise InvalidInput(f"디렉터리는 내려받을 수 없습니다: {clean}")
+        if (info.get("size") or 0) > MAX_FILE_BYTES:
+            raise InvalidInput(f"파일이 너무 큽니다 (한도 {MAX_FILE_BYTES}바이트): {clean}")
+        body = await self._json("GET", url, timeout=300, params={"type": "file", "format": "base64", "content": "1"})
+        try:
+            data = base64.b64decode(body["content"])
+        except (KeyError, TypeError, ValueError):
+            raise UnexpectedResponse(f"파일 내용을 읽지 못했습니다: {clean}") from None
+        local.parent.mkdir(parents=True, exist_ok=True)
+        local.write_bytes(data)
+        return {"path": str(local), "bytes": len(data)}
 
     async def close(self) -> None:
         """이 객체가 만든 커널만 삭제한다."""
