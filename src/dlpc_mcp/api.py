@@ -65,7 +65,11 @@ class DlpcClient:
             resp = await self.http.request(
                 method, "/api/v1" + path, headers=headers, follow_redirects=False, **kw)
         except httpx.HTTPError as e:
-            raise ApiError(0, f"연결에 실패했습니다 ({type(e).__name__})") from None
+            never_sent = isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
+            if method.upper() == "GET" or never_sent:
+                raise ApiError(0, f"연결에 실패했습니다 ({type(e).__name__})") from None
+            raise ApiError(0, f"요청을 보낸 뒤 응답을 받지 못해 결과를 알 수 없습니다 ({type(e).__name__}). "
+                              "다시 시도하기 전에 list_servers나 get_server로 상태를 확인하세요.") from None
         if resp.is_redirect and LOGIN_HOST in resp.headers.get("location", ""):
             raise LoginRequired()
         if resp.status_code in (401, 403):

@@ -35,7 +35,7 @@ claude mcp add dlpc -- uv run --directory <저장소 경로> dlpc-mcp
 | `start_server`, `stop_server` | 켜기, 끄기 |
 | `run_code` | Python 코드 실행 |
 | `run_command` | 셸 명령 실행 (`background=true` 지원) |
-| `list_files`, `upload_file`, `download_file` | 파일 목록과 전송 (파일당 50MB) |
+| `list_files`, `upload_file`, `download_file` | 파일 목록과 전송 (파일당 10MB, 로컬은 절대 경로) |
 
 ## 주의
 
@@ -45,6 +45,20 @@ claude mcp add dlpc -- uv run --directory <저장소 경로> dlpc-mcp
 - 로그인 쿠키는 `~/.config/dlpc-mcp/session.json`(권한 600)에만 저장합니다. 비밀번호는 저장하지 않습니다.
 - 서버 시작에는 몇 분이 걸릴 수 있습니다.
 - 실행과 파일 도구는 기본 Jupyter Lab 서버만 지원합니다.
+
+## DLPC 이용 시 지킬 것
+
+- 교육과 연구 목적으로만 씁니다. 계정은 신청자 본인만 씁니다. 이용 기간은 최대 1학기이며 더 쓰려면 재신청하거나 연장합니다.
+- 큰 파일은 JupyterLab 경로(이 MCP의 올리기·내려받기 포함)로 옮기지 않습니다. 다른 사용자의 네트워크를 방해합니다.
+  서버에서 `git clone`, `huggingface-cli download`, `wget`, `gdown`으로 직접 받습니다.
+- 관리자 허용을 확인하기 전에는 `code tunnel`, reverse SSH, cloudflared 같은 외부 중계 연결을 만들지 않습니다.
+- 저장소의 파일은 손실될 수 있습니다. 코드와 결과는 Git 등에 백업합니다.
+- 토큰은 코드와 Git에 넣지 않고, 서버 터미널에서 `huggingface-cli login`으로만 넣습니다.
+
+## 확인 상태
+
+2026-12-04 기준으로 목록 조회, 코드·명령 실행, 파일 전송, 백그라운드 작업은 실제 서버에서 확인했습니다.
+MCP를 통한 **서버 생성·켜기·끄기는 아직 실제 API로 시험하지 않았습니다.**
 
 ## 개발
 

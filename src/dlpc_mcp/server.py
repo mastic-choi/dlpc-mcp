@@ -30,6 +30,18 @@ async def wait_ready(client, job_id: int, wait_seconds: float, ping, interval: f
         await asyncio.sleep(interval)
 
 
+RULES = """국민대학교 딥러닝 프라이빗 클라우드(DLPC)의 노트북 서버를 다룹니다.
+학교 공용 서비스이므로 다음을 지키세요.
+- 교육과 연구 목적으로만 쓰고, 계정은 본인만 씁니다.
+- 큰 파일(모델, 데이터, checkpoint)은 upload_file/download_file로 옮기지 말고 서버에서 직접 받거나 내보냅니다
+  (git clone, huggingface-cli download, wget, gdown).
+- 관리자가 허용했다고 확인되기 전에는 code tunnel, reverse SSH, cloudflared 같은 외부 중계 연결을 만들지 않습니다.
+- 토큰과 비밀번호를 코드, 명령, 도구 입력, Git에 넣지 않습니다. 필요하면 사용자가 서버 터미널에서
+  직접 huggingface-cli login 하도록 안내합니다.
+- 오래 걸리는 작업은 background=true로 실행해 출력을 파일에 남기고, 중간에 끊겨도 이어서 돌 수 있게 결과를 저장합니다.
+- 서버 저장소의 파일은 사라질 수 있으므로 코드와 결과는 Git 등에 백업합니다."""
+
+
 def build_server(client_factory=DlpcClient.from_session, login=login_interactive,
                  ping=None, poll_interval: float = 5.0, jupyter_factory=_jupyter) -> MCPServer:
     state: dict[str, Any] = {}
@@ -47,7 +59,7 @@ def build_server(client_factory=DlpcClient.from_session, login=login_interactive
         finally:
             await close_notebooks()
 
-    mcp = MCPServer("dlpc", instructions="국민대학교 딥러닝 프라이빗 클라우드(DLPC)의 노트북 서버를 다룹니다.",
+    mcp = MCPServer("dlpc", instructions=RULES,
                     lifespan=lifespan)
 
     def client():
@@ -126,10 +138,15 @@ def build_server(client_factory=DlpcClient.from_session, login=login_interactive
 
     @tool
     async def stop_server(server_id: int) -> dict[str, Any]:
-        """서버를 끕니다. 실행 중인 작업(백그라운드 작업 포함)이 사라집니다. 서버를 삭제하지는 않습니다."""
+        """서버를 끕니다. 실행 중인 작업(백그라운드 작업 포함)이 사라집니다. 끄기 전에 필요한 결과를
+        Git 등에 백업했는지 확인하세요. 서버를 삭제하지는 않습니다."""
         result = await client().stop(server_id)
-        server = summarize(await client().get_job(server_id))
-        return {"sent": result["sent"], "previous_status": result["status"], "server": server}
+        reply = {"sent": result["sent"], "previous_status": result["status"]}
+        try:
+            reply["server"] = summarize(await client().get_job(server_id))
+        except DlpcError as e:
+            reply["error"] = f"끄기 요청은 처리됐지만 이후 상태 확인에 실패했습니다: {e}"
+        return reply
 
     async def waited(server_id: int, wait_seconds: int) -> dict[str, Any]:
         try:
@@ -151,7 +168,9 @@ def build_server(client_factory=DlpcClient.from_session, login=login_interactive
                           timeout_seconds: int = 300) -> dict[str, Any]:
         """실행 중인 서버에서 셸 명령(bash)을 실행합니다. 오래 걸리는 학습은 background=true로 실행하세요.
         그러면 PID와 로그 파일 경로를 바로 돌려주며, 진행 상황은 로그를 읽어 확인합니다.
-        로그 마지막의 'exit code: N'이 성공 여부입니다."""
+        로그 마지막의 'exit code: N'이 성공 여부입니다.
+        관리자 허용 없이 code tunnel, reverse SSH, cloudflared 같은 외부 중계 연결을 만들지 마세요.
+        명령에 토큰이나 비밀번호를 넣지 마세요."""
         notebook_, family = await usable(server_id)
         return dataclasses.asdict(await notebook_.run_command(
             command, background=background, framework=family, timeout=timeout_seconds))
@@ -165,14 +184,16 @@ def build_server(client_factory=DlpcClient.from_session, login=login_interactive
     @tool
     async def upload_file(server_id: int, local_path: str, remote_path: str,
                           overwrite: bool = False) -> dict[str, Any]:
-        """내 컴퓨터의 파일을 서버로 올립니다 (최대 50MB). overwrite=false면 기존 파일을 덮어쓰지 않습니다."""
+        """내 컴퓨터의 파일(절대 경로)을 서버로 올립니다 (최대 10MB). overwrite=false면 기존 파일을 덮어쓰지 않습니다.
+        큰 파일은 run_command로 서버에서 직접 받으세요."""
         notebook_, _ = await usable(server_id)
         return await notebook_.upload(local_path, remote_path, overwrite)
 
     @tool
     async def download_file(server_id: int, remote_path: str, local_path: str,
                             overwrite: bool = False) -> dict[str, Any]:
-        """서버의 파일을 내 컴퓨터로 내려받습니다 (최대 50MB). overwrite=false면 기존 파일을 덮어쓰지 않습니다."""
+        """서버의 파일을 내 컴퓨터(절대 경로)로 내려받습니다 (최대 10MB). overwrite=false면 기존 파일을 덮어쓰지 않습니다.
+        큰 파일은 Git이나 Hugging Face 등으로 서버에서 직접 내보내세요."""
         notebook_, _ = await usable(server_id)
         return await notebook_.download(remote_path, local_path, overwrite)
 

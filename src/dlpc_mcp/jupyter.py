@@ -17,7 +17,9 @@ from .auth import BASE_URL
 from .errors import ApiError, DlpcError, InvalidInput, LoginRequired, NotFound, NotRunning, UnexpectedResponse
 
 MAX_OUTPUT = 20000
-MAX_FILE_BYTES = 50 * 1024 * 1024
+MAX_FILE_BYTES = 10 * 1024 * 1024
+_TOO_BIG = ("파일이 너무 큽니다 (한도 10MB). 큰 파일은 JupyterLab 경로로 옮기지 말고 run_command로 서버에서 직접 "
+            "받으세요 (git clone, huggingface-cli download, wget, gdown)")
 _EXIT = re.compile(r"exit code: (-?\d+)\s*$")
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 
@@ -68,6 +70,14 @@ def build_command_code(command: str, background: bool) -> str:
     return f"{_BACKGROUND if background else _FOREGROUND}\n_dlpc_run({command!r})\n"
 
 
+def _local(path: Path) -> Path:
+    """상대 경로는 MCP 프로세스의 폴더 기준이 되어 엉뚱한 파일을 가리키므로 받지 않는다."""
+    expanded = Path(path).expanduser()
+    if not expanded.is_absolute():
+        raise InvalidInput(f"내 컴퓨터의 파일은 절대 경로로 지정하세요: {path}")
+    return expanded
+
+
 def _remote(path: str) -> tuple[str, str]:
     """홈 기준 원격 경로를 (정리한 경로, URL 경로)로 바꾼다."""
     parts = [p for p in path.split("/") if p not in ("", ".")]
@@ -80,7 +90,7 @@ class _Output:
     """뒷부분을 우선 남기는 출력 모음."""
 
     def __init__(self):
-        self.text, self.dropped = "", 0
+        self.text, self.dropped, self.code_sent = "", 0, False
 
     def add(self, text: str) -> None:
         self.text += _ANSI.sub("", text)
@@ -200,6 +210,8 @@ class JupyterClient:
                 async with asyncio.timeout(timeout):
                     status = await self._run(kernel_id, code, output)
             except TimeoutError:
+                if not output.code_sent:
+                    raise ApiError(0, "시간 안에 커널에 연결하지 못해 코드를 실행하지 않았습니다.") from None
                 try:
                     await self.request("POST", f"api/kernels/{kernel_id}/interrupt")
                     output.add(f"\n[{timeout:g}초 시간 초과: 커널을 중단했습니다]")
@@ -232,7 +244,7 @@ class JupyterClient:
                     parent = (m.get("parent_header") or {}).get("msg_id")
                     content = m.get("content") or {}
                     if kind == "kernel_info_reply" and parent == info_id and not sent:
-                        sent = True
+                        sent = output.code_sent = True
                         await ws.send(message("execute_request", {
                             "code": code, "silent": False, "store_history": True,
                             "user_expressions": {}, "allow_stdin": False, "stop_on_error": True}, exec_id))
@@ -283,14 +295,14 @@ class JupyterClient:
         return [{k: row.get(k) for k in ("name", "path", "type", "size")} for row in data.get("content") or []]
 
     async def upload(self, local: Path, remote: str, overwrite: bool = False) -> dict:
-        local = Path(local).expanduser()
+        local = _local(local)
         clean, url = _remote(remote)
         if not clean:
             raise InvalidInput("원격 파일 경로를 지정하세요.")
         if not local.is_file():
             raise InvalidInput(f"올릴 파일이 없거나 파일이 아닙니다: {local}")
         if local.stat().st_size > MAX_FILE_BYTES:
-            raise InvalidInput(f"파일이 너무 큽니다 (한도 {MAX_FILE_BYTES}바이트): {local}")
+            raise InvalidInput(f"{_TOO_BIG}: {local}")
         if not overwrite:
             try:
                 await self.request("GET", url, params={"content": "0"})
@@ -305,7 +317,7 @@ class JupyterClient:
         return {"path": clean, "bytes": len(data)}
 
     async def download(self, remote: str, local: Path, overwrite: bool = False) -> dict:
-        local = Path(local).expanduser()
+        local = _local(local)
         clean, url = _remote(remote)
         if local.is_dir():
             raise InvalidInput(f"저장할 위치는 파일 경로여야 합니다: {local}")
@@ -315,7 +327,7 @@ class JupyterClient:
         if info.get("type") == "directory":
             raise InvalidInput(f"디렉터리는 내려받을 수 없습니다: {clean}")
         if (info.get("size") or 0) > MAX_FILE_BYTES:
-            raise InvalidInput(f"파일이 너무 큽니다 (한도 {MAX_FILE_BYTES}바이트): {clean}")
+            raise InvalidInput(f"{_TOO_BIG}: {clean}")
         body = await self._json("GET", url, timeout=300, params={"type": "file", "format": "base64", "content": "1"})
         try:
             data = base64.b64decode(body["content"])
