@@ -1,0 +1,22 @@
+[project]
+name = "dlpc-mcp"
+version = "0.1.0"
+description = "국민대학교 딥러닝 프라이빗 클라우드(DLPC) MCP 서버"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["mcp>=2.3,<3", "httpx>=0.28,<1", "websockets>=15", "playwright>=1.50"]
+
+[project.scripts]
+dlpc-mcp = "dlpc_mcp.server:main"
+
+[dependency-groups]
+dev = ["pytest", "pytest-asyncio"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
