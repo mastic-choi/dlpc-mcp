@@ -31,4 +31,3 @@ class ApiError(DlpcError):
     def __init__(self, status: int, detail: str):
         super().__init__(f"DLPC 요청이 실패했습니다 (HTTP {status}): {detail}")
         self.status = status
-        self.detail = detail

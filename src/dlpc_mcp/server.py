@@ -125,7 +125,8 @@ def build_server(client_factory=DlpcClient.from_session, login=login_interactive
         """브라우저 창을 열어 DLPC(K-CONNECT)에 직접 로그인합니다. 비밀번호는 저장하지 않습니다."""
         await do_login()
         await close_notebooks()
-        state.pop("client", None)
+        if old := state.pop("client", None):
+            await old.http.aclose()
         return {"logged_in": True}
 
     @tool

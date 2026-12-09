@@ -8,7 +8,17 @@ from dlpc_mcp.server import build_server
 JOB = {"id": 1, "name": "n", "status": "stopped", "cpuCores": 2, "gpuCores": 0, "latestTask": 9, "environs": []}
 
 
+class FakeHttp:
+    closed = False
+
+    async def aclose(self):
+        self.closed = True
+
+
 class FakeClient:
+    def __init__(self):
+        self.http = FakeHttp()
+
     async def list_jobs(self):
         return [JOB]
 
@@ -68,8 +78,8 @@ async def test_login_resets_cached_client():
     made, logins = [], []
 
     def factory():
-        made.append(1)
-        return FakeClient()
+        made.append(FakeClient())
+        return made[-1]
 
     async def login():
         logins.append(1)
@@ -81,5 +91,6 @@ async def test_login_resets_cached_client():
         assert len(made) == 1
         r = await c.call_tool("login", {})
         assert not r.is_error and logins == [1]
+        assert made[0].http.closed
         await c.call_tool("list_servers", {})
     assert len(made) == 2

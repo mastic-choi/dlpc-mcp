@@ -180,7 +180,7 @@ class JupyterClient:
 
     def _xsrf(self) -> str | None:
         for cookie in self.http.cookies.jar:
-            if cookie.name == "_xsrf" and cookie.path.rstrip("/").startswith(self.base):
+            if cookie.name == "_xsrf" and cookie.path.rstrip("/") == self.base:
                 return cookie.value.strip('"')
         return None
 
@@ -364,7 +364,7 @@ class JupyterClient:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + wait_seconds
         while True:
-            # 한 번에 한 번씩만 읽고 매번 락을 놓아, 기다리는 동안 다른 실행이 막히지 않게 한다.
+            # 매번 락을 놓아 기다리는 동안 다른 실행이 막히지 않게 한다.
             status = await self._status_once(log, pid, max(1, tail_lines), framework)
             if status["state"] in ("finished", "dead", "missing") or loop.time() >= deadline:
                 return status
@@ -413,7 +413,7 @@ class JupyterClient:
         return {"path": clean, "bytes": len(data)}
 
     async def _make_parents(self, clean: str) -> None:
-        """없는 상위 폴더를 위에서부터 만든다. 이미 있으면 아무것도 하지 않는다."""
+        """없는 상위 폴더를 위에서부터 만든다."""
         parts = clean.split("/")[:-1]
         for i in range(1, len(parts) + 1):
             folder = "/".join(parts[:i])
@@ -427,8 +427,7 @@ class JupyterClient:
                     await self._explain_failed_write(folder, e, certain_not_written=True)
 
     async def _explain_failed_write(self, target: str, error: NotRunning, certain_not_written: bool):
-        """쓰기가 서버 오류(HTTP 5xx)로 끝났을 때 원인을 구분해 알린다. 서버가 살아 있으면 꺼짐으로 오해하지 않게 하고,
-        게이트웨이 오류(502/503/504)는 저장 여부를 알 수 없다고 알린다."""
+        """쓰기 5xx의 원인을 구분한다: 서버 꺼짐, 거부(500), 게이트웨이 오류(저장 여부 불명)."""
         if not await self.ping():
             raise error from None
         status = getattr(error, "status", 500)

@@ -100,3 +100,9 @@ async def test_writes_send_xsrf_header():
     await make(proxy).execute("x")
     [create] = proxy.of("POST", "/api/kernels")
     assert create.headers["x-xsrftoken"] == "XS"
+
+
+async def test_xsrf_cookie_of_another_server_is_not_used():
+    client = make(Proxy())
+    client.http.cookies.set("_xsrf", "OTHER", domain="dlpc.cs.kookmin.ac.kr", path="/notebook/J55/")
+    assert client._xsrf() is None

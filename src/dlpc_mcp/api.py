@@ -100,9 +100,6 @@ class DlpcClient:
             raise UnexpectedResponse(f"DLPC 응답에 results가 없습니다 (API 변경 가능성): {path}")
         return rows, data.get("total", len(rows))
 
-    async def me(self) -> dict:
-        return await self._get_json("/user/0/")
-
     async def list_jobs(self) -> list[dict]:
         jobs: list[dict] = []
         page = 1
