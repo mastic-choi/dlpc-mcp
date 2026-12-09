@@ -39,8 +39,10 @@ def _runtime(task: dict, status: str | None) -> dict:
     if started and status == "running":
         try:
             began = datetime.datetime.fromisoformat(started)
+            if began.tzinfo is None:  # 시간대가 없으면 DLPC 표기(KST)로 본다
+                began = began.replace(tzinfo=datetime.timezone(datetime.timedelta(hours=9)))
             info["running_for_seconds"] = max(0, int((datetime.datetime.now(datetime.timezone.utc) - began).total_seconds()))
-        except ValueError:
+        except (ValueError, TypeError):
             pass
     return info
 

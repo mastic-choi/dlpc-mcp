@@ -22,7 +22,8 @@ _TOO_BIG = ("파일이 너무 큽니다 (한도 10MB). 큰 파일은 JupyterLab 
             "받으세요 (git clone, huggingface-cli download, wget, gdown)")
 _EXIT = re.compile(r"exit code: (-?\d+)\s*$")
 # 서버 이미지의 distutils-precedence.pth가 python을 실행할 때마다 내는 무해한 오류 문구
-_DISTUTILS_NOISE = re.compile(r"Error processing line 1 of [^\n]*distutils-precedence\.pth:[\s\S]*?Remainder of file ignored\n?")
+_DISTUTILS_NOISE = re.compile(r"Error processing line 1 of [^\n]*distutils-precedence\.pth:\n\n(?:[ \t][^\n]*\n)+"
+                              r"[\w.]*Error: [^\n]*\n\nRemainder of file ignored\n?")
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 
 
@@ -34,7 +35,9 @@ class ExecResult:
     kernel: str
 
 
-_NOHUP = re.compile(r"(?<![\w./-])nohup(?![\w.-])")
+# 명령 위치(줄·;·&·|·( 뒤, 변수 지정 뒤)의 nohup만 찾는다. echo nohup, grep nohup 같은 인자는 제외한다.
+_NOHUP = re.compile(r"(?:^|[;&|(\n]|\$\()\s*(?:\w+=\S*\s+)*nohup(?![\w.-])")
+_SETSID = re.compile(r"(?<![\w./-])setsid(?![\w.-])")
 _NOHUP_HELP = ("foreground 명령에서는 nohup으로 띄운 작업도 시간 초과나 중단 때 함께 종료됩니다. "
                "오래 걸리는 작업은 background=true로 실행하세요 (로그 경로를 돌려주고 job_status로 확인할 수 있습니다). "
                "직접 띄우려면 `setsid cmd > log 2>&1 < /dev/null &`처럼 새 세션과 출력 redirect를 쓰세요.")
@@ -45,7 +48,7 @@ def _dlpc_env():
     import os, sys
     env = dict(os.environ)
     env["PATH"] = os.path.dirname(sys.executable) + os.pathsep + env.get("PATH", "")
-    if env.get("MPLBACKEND", "").startswith("module://matplotlib_inline"):
+    if "backend_inline" in env.get("MPLBACKEND", ""):
         del env["MPLBACKEND"]  # inline 백엔드는 커널 밖 스크립트에서 import 오류를 낸다
     return env
 """
@@ -198,7 +201,9 @@ class JupyterClient:
         if resp.status_code in (401, 403):
             raise LoginRequired("노트북 서버 접근이 거부됐습니다. login 도구로 다시 로그인하세요.")
         if resp.status_code in (500, 502, 503, 504):
-            raise NotRunning(f"노트북 서버가 아직 준비되지 않았거나 꺼져 있습니다 (HTTP {resp.status_code}).")
+            error = NotRunning(f"노트북 서버가 아직 준비되지 않았거나 꺼져 있습니다 (HTTP {resp.status_code}).")
+            error.status = resp.status_code
+            raise error
         if resp.status_code == 404:
             raise NotFound(f"노트북 서버에서 찾을 수 없습니다: {path}")
         if not resp.is_success:
@@ -344,7 +349,7 @@ class JupyterClient:
 
     async def run_command(self, command: str, *, background: bool = False, framework: str | None = None,
                           timeout: float = 300) -> ExecResult:
-        if not background and _NOHUP.search(command):
+        if not background and _NOHUP.search(command) and not _SETSID.search(command):
             raise InvalidInput(_NOHUP_HELP)
         result = await self.execute(build_command_code(command, background), framework=framework, timeout=timeout)
         if result.status == "ok" and not background:
@@ -354,10 +359,19 @@ class JupyterClient:
         return result
 
     async def job_status(self, log: str, pid: int | None = None, wait_seconds: float = 0,
-                         tail_lines: int = 30, framework: str | None = None) -> dict:
-        """백그라운드 작업 로그를 읽는다. wait_seconds > 0이면 끝나거나 그 시간이 될 때까지 기다린다."""
-        code = build_status_code(log, pid, wait_seconds, max(1, tail_lines))
-        result = await self.execute(code, framework=framework, timeout=wait_seconds + 60)
+                         tail_lines: int = 30, framework: str | None = None, poll_interval: float = 5.0) -> dict:
+        """백그라운드 작업 로그를 읽는다. wait_seconds > 0이면 끝나거나 그 시간이 될 때까지 poll_interval마다 다시 읽는다."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + wait_seconds
+        while True:
+            # 한 번에 한 번씩만 읽고 매번 락을 놓아, 기다리는 동안 다른 실행이 막히지 않게 한다.
+            status = await self._status_once(log, pid, max(1, tail_lines), framework)
+            if status["state"] in ("finished", "dead", "missing") or loop.time() >= deadline:
+                return status
+            await asyncio.sleep(max(0.0, min(poll_interval, deadline - loop.time())))
+
+    async def _status_once(self, log: str, pid: int | None, tail_lines: int, framework: str | None) -> dict:
+        result = await self.execute(build_status_code(log, pid, 0, tail_lines), framework=framework, timeout=60)
         if result.status != "ok":
             raise ApiError(0, f"작업 상태를 읽지 못했습니다: {result.output[-300:]}")
         try:
@@ -394,8 +408,8 @@ class JupyterClient:
         try:
             await self.request("PUT", url, timeout=300, json={
                 "type": "file", "format": "base64", "content": base64.b64encode(data).decode()})
-        except NotRunning:
-            await self._explain_rejected_write(clean)
+        except NotRunning as e:
+            await self._explain_failed_write(clean, e, certain_not_written=False)
         return {"path": clean, "bytes": len(data)}
 
     async def _make_parents(self, clean: str) -> None:
@@ -409,15 +423,20 @@ class JupyterClient:
             except NotFound:
                 try:
                     await self.request("PUT", url, json={"type": "directory"})
-                except NotRunning:
-                    await self._explain_rejected_write(folder)
+                except NotRunning as e:
+                    await self._explain_failed_write(folder, e, certain_not_written=True)
 
-    async def _explain_rejected_write(self, target: str):
-        """쓰기에 서버 오류(HTTP 5xx)가 났을 때, 서버가 살아 있으면 서버 꺼짐으로 오해하지 않게 알린다."""
-        if await self.ping():
-            raise ApiError(500, f"노트북 서버는 응답 중이지만 '{target}' 저장을 거부했습니다. "
-                                "경로, 쓰기 권한, 디스크 용량을 확인하세요.") from None
-        raise NotRunning("노트북 서버가 아직 준비되지 않았거나 꺼져 있습니다.") from None
+    async def _explain_failed_write(self, target: str, error: NotRunning, certain_not_written: bool):
+        """쓰기가 서버 오류(HTTP 5xx)로 끝났을 때 원인을 구분해 알린다. 서버가 살아 있으면 꺼짐으로 오해하지 않게 하고,
+        게이트웨이 오류(502/503/504)는 저장 여부를 알 수 없다고 알린다."""
+        if not await self.ping():
+            raise error from None
+        status = getattr(error, "status", 500)
+        if status == 500 or certain_not_written:
+            raise ApiError(status, f"노트북 서버는 응답 중이지만 '{target}' 저장을 거부했습니다. "
+                                   "경로, 쓰기 권한, 디스크 용량을 확인하세요.") from None
+        raise ApiError(status, f"'{target}' 저장 요청이 HTTP {status}로 끝나 저장됐는지 알 수 없습니다. "
+                               "list_files로 확인한 뒤 필요하면 overwrite=true로 다시 시도하세요.") from None
 
     async def download(self, remote: str, local: Path, overwrite: bool = False) -> dict:
         local = _local(local)

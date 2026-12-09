@@ -199,3 +199,91 @@ async def test_hidden_remote_paths_are_rejected_with_explanation(tmp_path):
     assert "숨김" in str(e.value) and "run_command" in str(e.value)
     with pytest.raises(InvalidInput):
         await make(Tree()).list_files("a/.hidden")
+
+
+# --- 코드리뷰 반영 ---
+async def test_upload_gateway_error_is_reported_as_uncertain(tmp_path):
+    src = tmp_path / "s.txt"
+    src.write_text("x")
+    for status in (502, 504):
+        with pytest.raises(ApiError) as e:
+            await make(Tree(fail_put=status)).upload(src, "c.txt")
+        assert str(status) in str(e.value) and "알 수 없" in str(e.value) and "list_files" in str(e.value)
+        assert "거부" not in str(e.value)
+
+
+async def test_upload_gateway_error_with_server_down_is_not_running(tmp_path):
+    from dlpc_mcp.errors import NotRunning
+    src = tmp_path / "s.txt"
+    src.write_text("x")
+    with pytest.raises(NotRunning):
+        await make(Proxy(status=504)).upload(src, "c.txt", overwrite=True)
+
+
+async def test_job_status_wait_polls_without_holding_the_kernel(monkeypatch):
+    client = make(Proxy())
+    replies = [{"state": "running", "exit_code": None, "tail": "", "log_bytes": 0}] * 2 + [
+        {"state": "finished", "exit_code": 0, "tail": "ok", "log_bytes": 2}]
+    codes = []
+
+    async def fake_execute(code, **kw):
+        codes.append((code, kw))
+        from dlpc_mcp.jupyter import ExecResult
+        return ExecResult("ok", json.dumps(replies[len(codes) - 1]) + "\n", False, "k")
+
+    monkeypatch.setattr(client, "execute", fake_execute)
+    r = await client.job_status("a.log", pid=1, wait_seconds=60, poll_interval=0)
+    assert r["state"] == "finished" and len(codes) == 3
+    assert all("0.0, 30)" in c for c, _ in codes) and all(kw["timeout"] < 120 for _, kw in codes)
+
+
+async def test_job_status_wait_gives_up_at_deadline(monkeypatch):
+    client = make(Proxy())
+
+    async def fake_execute(code, **kw):
+        from dlpc_mcp.jupyter import ExecResult
+        return ExecResult("ok", json.dumps({"state": "running", "exit_code": None, "tail": "", "log_bytes": 0}), False, "k")
+
+    monkeypatch.setattr(client, "execute", fake_execute)
+    r = await client.job_status("a.log", pid=1, wait_seconds=0.2, poll_interval=0.05)
+    assert r["state"] == "running"
+
+
+@pytest.mark.parametrize("command,rejected", [
+    ("nohup python t.py &", True),
+    ("cd x && nohup python t.py > l 2>&1 &", True),
+    ("FOO=1 nohup python t.py", True),
+    ("echo a; nohup python t.py", True),
+    ("echo nohup", False),
+    ("grep nohup log.txt", False),
+    ("cat nohup.out", False),
+    ("setsid nohup python t.py > l 2>&1 < /dev/null &", False),
+])
+async def test_nohup_guard_matches_only_command_position(command, rejected):
+    sock = Socket([("stream", {"text": "exit code: 0\n"})])
+    if rejected:
+        with pytest.raises(InvalidInput):
+            await make(Proxy(), sock).run_command(command)
+    else:
+        assert (await make(Proxy(), sock).run_command(command)).status == "ok"
+
+
+def test_old_ipykernel_inline_backend_is_dropped_too(tmp_path):
+    out = run(build_command_code('echo "mpl=${MPLBACKEND-unset}"', False), tmp_path,
+              MPLBACKEND="module://ipykernel.pylab.backend_inline")
+    assert "mpl=unset" in out
+
+
+async def test_incomplete_noise_header_does_not_swallow_later_output():
+    text = ("Error processing line 1 of /x/distutils-precedence.pth:\n\n  Traceback\n"
+            + "real log line\n" * 5 + NOISE)
+    sock = Socket([("stream", {"text": text})])
+    r = await make(Proxy(), sock).execute("x")
+    assert r.output.count("real log line") == 5
+
+
+def test_runtime_handles_naive_timestamp():
+    from dlpc_mcp.server import _runtime
+    info = _runtime({"runningTime": "2020-01-01T00:00:00"}, "running")
+    assert info["running_for_seconds"] > 86400 * 365
+    assert _runtime({"runningTime": "garbage"}, "running")["running_for_seconds"] is None
