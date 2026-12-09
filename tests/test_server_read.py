@@ -36,8 +36,23 @@ async def test_list_servers_returns_summaries():
 async def test_get_server_includes_task_and_events():
     r = await call(build_server(client_factory=FakeClient), "get_server", {"server_id": 1})
     data = json.loads(r.content[0].text)
-    assert set(data) == {"server", "task_status", "events"}
-    assert data["task_status"] == "stopped"
+    assert set(data) == {"server", "task_status", "running_since", "running_for_seconds", "limits", "events"}
+    assert data["task_status"] == "stopped" and data["running_for_seconds"] is None
+    assert "관리자" in data["limits"]
+
+
+async def test_get_server_shows_how_long_it_has_been_running():
+    running = {**JOB, "status": "running"}
+
+    class Running(FakeClient):
+        async def get_job(self, job_id):
+            return running
+
+        async def get_task(self, task_id):
+            return {"status": "running", "runningTime": "2020-01-01T00:00:00+09:00"}
+
+    data = json.loads((await call(build_server(client_factory=Running), "get_server", {"server_id": 1})).content[0].text)
+    assert data["running_since"].startswith("2020") and data["running_for_seconds"] > 86400 * 365
 
 
 async def test_login_required_is_reported_in_korean():

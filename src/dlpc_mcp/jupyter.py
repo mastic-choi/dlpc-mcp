@@ -21,6 +21,8 @@ MAX_FILE_BYTES = 10 * 1024 * 1024
 _TOO_BIG = ("파일이 너무 큽니다 (한도 10MB). 큰 파일은 JupyterLab 경로로 옮기지 말고 run_command로 서버에서 직접 "
             "받으세요 (git clone, huggingface-cli download, wget, gdown)")
 _EXIT = re.compile(r"exit code: (-?\d+)\s*$")
+# 서버 이미지의 distutils-precedence.pth가 python을 실행할 때마다 내는 무해한 오류 문구
+_DISTUTILS_NOISE = re.compile(r"Error processing line 1 of [^\n]*distutils-precedence\.pth:[\s\S]*?Remainder of file ignored\n?")
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 
 
@@ -32,11 +34,26 @@ class ExecResult:
     kernel: str
 
 
-_FOREGROUND = """\
-def _dlpc_run(command):
-    import os, signal, subprocess, sys
+_NOHUP = re.compile(r"(?<![\w./-])nohup(?![\w.-])")
+_NOHUP_HELP = ("foreground 명령에서는 nohup으로 띄운 작업도 시간 초과나 중단 때 함께 종료됩니다. "
+               "오래 걸리는 작업은 background=true로 실행하세요 (로그 경로를 돌려주고 job_status로 확인할 수 있습니다). "
+               "직접 띄우려면 `setsid cmd > log 2>&1 < /dev/null &`처럼 새 세션과 출력 redirect를 쓰세요.")
+
+# 커널 셸이 물려주는 환경 중 일반 스크립트를 깨는 값을 정리한다.
+_ENV = """\
+def _dlpc_env():
+    import os, sys
     env = dict(os.environ)
     env["PATH"] = os.path.dirname(sys.executable) + os.pathsep + env.get("PATH", "")
+    if env.get("MPLBACKEND", "").startswith("module://matplotlib_inline"):
+        del env["MPLBACKEND"]  # inline 백엔드는 커널 밖 스크립트에서 import 오류를 낸다
+    return env
+"""
+
+_FOREGROUND = """\
+def _dlpc_run(command):
+    import os, signal, subprocess
+    env = _dlpc_env()
     p = subprocess.Popen(["/bin/bash", "-c", command], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, env=env, text=True, errors="replace", start_new_session=True)
     try:
@@ -50,9 +67,8 @@ def _dlpc_run(command):
 
 _BACKGROUND = """\
 def _dlpc_run(command):
-    import os, subprocess, sys, time, uuid
-    env = dict(os.environ)
-    env["PATH"] = os.path.dirname(sys.executable) + os.pathsep + env.get("PATH", "")
+    import os, subprocess, time, uuid
+    env = _dlpc_env()
     folder = os.path.expanduser("~/.dlpc-mcp/logs")
     os.makedirs(folder, exist_ok=True)
     path = os.path.join(folder, time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + uuid.uuid4().hex[:6] + ".log")
@@ -67,7 +83,52 @@ def _dlpc_run(command):
 
 def build_command_code(command: str, background: bool) -> str:
     """셸 명령을 선택한 커널의 Python 환경에서 실행하는 코드를 만든다."""
-    return f"{_BACKGROUND if background else _FOREGROUND}\n_dlpc_run({command!r})\n"
+    return f"{_ENV}\n{_BACKGROUND if background else _FOREGROUND}\n_dlpc_run({command!r})\n"
+
+
+_STATUS = """\
+def _dlpc_status(log, pid, wait, tail):
+    import json, os, re, time
+    path = os.path.expanduser(log)
+
+    def alive(n):
+        if os.path.isdir("/proc/self"):  # 끝났지만 아직 회수되지 않은 좀비는 살아 있는 것으로 보지 않는다
+            try:
+                with open(f"/proc/{n}/stat") as f:
+                    return f.read().rsplit(")", 1)[1].split()[0] not in ("Z", "X")
+            except OSError:
+                return False
+        try:
+            os.kill(n, 0)
+            return True
+        except OSError:
+            return False
+
+    deadline = time.time() + wait
+    while True:
+        try:
+            size = os.path.getsize(path)
+            with open(path, "rb") as f:
+                f.seek(max(0, size - 65536))
+                text = f.read().decode("utf-8", "replace")
+        except OSError:
+            print(json.dumps({"state": "missing", "exit_code": None, "tail": "", "log_bytes": 0}))
+            return
+        m = re.search(r"exit code: (-?\\d+)\\s*$", text)
+        running = alive(pid) if pid is not None else None
+        if m or running is False or time.time() >= deadline:
+            break
+        time.sleep(min(2, max(0.1, deadline - time.time())))
+    lines = text.splitlines()[-tail:]
+    state = "finished" if m else "dead" if running is False else "running" if running else "unknown"
+    print(json.dumps({"state": state, "exit_code": int(m.group(1)) if m else None,
+                      "tail": "\\n".join(lines), "log_bytes": size}, ensure_ascii=False))
+"""
+
+
+def build_status_code(log: str, pid: int | None, wait_seconds: float, tail_lines: int) -> str:
+    """백그라운드 작업의 로그를 읽어 상태를 JSON 한 줄로 출력하는 코드를 만든다."""
+    return f"{_STATUS}\n_dlpc_status({log!r}, {pid!r}, {float(wait_seconds)!r}, {int(tail_lines)!r})\n"
 
 
 def _local(path: Path) -> Path:
@@ -83,6 +144,8 @@ def _remote(path: str) -> tuple[str, str]:
     parts = [p for p in path.split("/") if p not in ("", ".")]
     if ".." in parts:
         raise InvalidInput("원격 경로에는 '..'을 쓸 수 없습니다.")
+    if any(p.startswith(".") for p in parts):
+        raise InvalidInput("숨김 경로(.으로 시작)는 노트북 서버의 파일 API가 막습니다. run_command로 다루세요.")
     return "/".join(parts), "/".join(["api/contents", *(quote(p, safe="") for p in parts)])
 
 
@@ -100,7 +163,8 @@ class _Output:
             self.dropped += extra
 
     def result(self, status, kernel: str) -> ExecResult:
-        text = f"[앞부분 {self.dropped}자 생략]\n{self.text}" if self.dropped else self.text
+        text = _DISTUTILS_NOISE.sub("", self.text)
+        text = f"[앞부분 {self.dropped}자 생략]\n{text}" if self.dropped else text
         return ExecResult(status, text, bool(self.dropped), kernel)
 
 
@@ -280,12 +344,26 @@ class JupyterClient:
 
     async def run_command(self, command: str, *, background: bool = False, framework: str | None = None,
                           timeout: float = 300) -> ExecResult:
+        if not background and _NOHUP.search(command):
+            raise InvalidInput(_NOHUP_HELP)
         result = await self.execute(build_command_code(command, background), framework=framework, timeout=timeout)
         if result.status == "ok" and not background:
             exit_code = _EXIT.search(result.output)
             if not exit_code or exit_code.group(1) != "0":
                 result.status = "error"
         return result
+
+    async def job_status(self, log: str, pid: int | None = None, wait_seconds: float = 0,
+                         tail_lines: int = 30, framework: str | None = None) -> dict:
+        """백그라운드 작업 로그를 읽는다. wait_seconds > 0이면 끝나거나 그 시간이 될 때까지 기다린다."""
+        code = build_status_code(log, pid, wait_seconds, max(1, tail_lines))
+        result = await self.execute(code, framework=framework, timeout=wait_seconds + 60)
+        if result.status != "ok":
+            raise ApiError(0, f"작업 상태를 읽지 못했습니다: {result.output[-300:]}")
+        try:
+            return json.loads(result.output.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            raise ApiError(0, "작업 상태 응답을 해석하지 못했습니다.") from None
 
     async def list_files(self, path: str = "") -> list[dict]:
         clean, url = _remote(path)
@@ -312,9 +390,34 @@ class JupyterClient:
                 raise InvalidInput(f"이미 있는 파일입니다. 덮어쓰려면 overwrite=true: {clean}")
         data = local.read_bytes()
         await self._refresh_xsrf()
-        await self.request("PUT", url, timeout=300, json={
-            "type": "file", "format": "base64", "content": base64.b64encode(data).decode()})
+        await self._make_parents(clean)
+        try:
+            await self.request("PUT", url, timeout=300, json={
+                "type": "file", "format": "base64", "content": base64.b64encode(data).decode()})
+        except NotRunning:
+            await self._explain_rejected_write(clean)
         return {"path": clean, "bytes": len(data)}
+
+    async def _make_parents(self, clean: str) -> None:
+        """없는 상위 폴더를 위에서부터 만든다. 이미 있으면 아무것도 하지 않는다."""
+        parts = clean.split("/")[:-1]
+        for i in range(1, len(parts) + 1):
+            folder = "/".join(parts[:i])
+            url = "/".join(["api/contents", *(quote(p, safe="") for p in parts[:i])])
+            try:
+                await self.request("GET", url, params={"content": "0"})
+            except NotFound:
+                try:
+                    await self.request("PUT", url, json={"type": "directory"})
+                except NotRunning:
+                    await self._explain_rejected_write(folder)
+
+    async def _explain_rejected_write(self, target: str):
+        """쓰기에 서버 오류(HTTP 5xx)가 났을 때, 서버가 살아 있으면 서버 꺼짐으로 오해하지 않게 알린다."""
+        if await self.ping():
+            raise ApiError(500, f"노트북 서버는 응답 중이지만 '{target}' 저장을 거부했습니다. "
+                                "경로, 쓰기 권한, 디스크 용량을 확인하세요.") from None
+        raise NotRunning("노트북 서버가 아직 준비되지 않았거나 꺼져 있습니다.") from None
 
     async def download(self, remote: str, local: Path, overwrite: bool = False) -> dict:
         local = _local(local)

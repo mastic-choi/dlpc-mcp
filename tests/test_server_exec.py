@@ -29,6 +29,10 @@ class Jupyter:
         self.calls.append((command, kw))
         return ExecResult("error", "exit code: 1", False, "k")
 
+    async def job_status(self, log, pid=None, wait_seconds=0, tail_lines=30, framework=None):
+        self.calls.append((log, {"pid": pid, "wait": wait_seconds, "tail": tail_lines, "framework": framework}))
+        return {"state": "running", "exit_code": None, "tail": "t", "log_bytes": 1}
+
     async def list_files(self, path=""):
         return [{"name": "a"}]
 
@@ -50,7 +54,7 @@ async def test_all_tools_listed():
     async with Client(build_server(client_factory=Api)) as c:
         names = {t.name for t in (await c.list_tools()).tools}
     assert names == {"login", "list_servers", "get_server", "create_server", "start_server", "stop_server",
-                     "run_code", "run_command", "list_files", "upload_file", "download_file"}
+                     "run_code", "run_command", "job_status", "list_files", "upload_file", "download_file"}
 
 
 async def test_exec_on_stopped_server_is_rejected():
@@ -89,3 +93,17 @@ async def test_kernels_closed_on_shutdown():
         await c.call_tool("run_code", {"server_id": 1, "code": "1"})
         assert made[0].closed is False
     assert made[0].closed is True
+
+
+async def test_job_status_clamps_wait_and_passes_framework():
+    made = []
+    async with Client(server(Api(), made)) as c:
+        r = await c.call_tool("job_status", {"server_id": 1, "log_path": "a.log", "pid": 7, "wait_seconds": 99999})
+    assert not r.is_error and json.loads(r.content[0].text)["state"] == "running"
+    assert made[0].calls[0] == ("a.log", {"pid": 7, "wait": 900, "tail": 30, "framework": "pytorch"})
+
+
+async def test_rules_cover_hf_and_background_guidance():
+    from dlpc_mcp.server import RULES
+    assert "HF_TOKEN_PATH" in RULES and "https://huggingface.co" in RULES and "job_status" in RULES
+    assert "huggingface-cli login" not in RULES

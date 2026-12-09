@@ -30,12 +30,13 @@ claude mcp add dlpc -- uv run --directory <저장소 경로> dlpc-mcp
 | 도구 | 하는 일 |
 |---|---|
 | `login` | 로그인 창을 열고 세션을 저장 |
-| `list_servers`, `get_server` | 서버 목록, 상세와 최근 이벤트 |
+| `list_servers`, `get_server` | 서버 목록, 상세, 최근 이벤트, 켜진 지 얼마나 됐는지 |
 | `create_server` | 개인용 Jupyter Lab 서버 생성 (framework, cpu, gpu) |
 | `start_server`, `stop_server` | 켜기, 끄기 |
 | `run_code` | Python 코드 실행 |
 | `run_command` | 셸 명령 실행 (`background=true` 지원) |
-| `list_files`, `upload_file`, `download_file` | 파일 목록과 전송 (파일당 10MB, 로컬은 절대 경로) |
+| `job_status` | background 작업의 상태(running/finished/dead), 종료 코드, 로그 끝부분. `wait_seconds`로 끝날 때까지 대기 |
+| `list_files`, `upload_file`, `download_file` | 파일 목록과 전송 (파일당 10MB, 로컬은 절대 경로, 올릴 때 상위 폴더 자동 생성, 숨김 경로는 불가) |
 
 ## 주의
 
@@ -45,6 +46,11 @@ claude mcp add dlpc -- uv run --directory <저장소 경로> dlpc-mcp
 - 로그인 쿠키는 `~/.config/dlpc-mcp/session.json`(권한 600)에만 저장합니다. 비밀번호는 저장하지 않습니다.
 - 서버 시작에는 몇 분이 걸릴 수 있습니다.
 - 실행과 파일 도구는 기본 Jupyter Lab 서버만 지원합니다.
+- foreground `run_command`가 시간 초과나 중단으로 끊기면 그 명령이 띄운 `&`/`nohup` 하위 작업도 함께 종료됩니다.
+  그래서 foreground의 `nohup`은 거절합니다. 오래 걸리는 작업은 `background=true`를 쓰고 `job_status`로 확인합니다.
+- 명령 셸에는 커널의 `MPLBACKEND=inline`을 넘기지 않습니다. 서버 이미지의 `_distutils_hack` 오류 문구는
+  환경을 바꾸지 않고 결과에서 그 문구만 걸러냅니다.
+- DLPC API는 작업 최대 실행 시간이나 자동 종료 조건을 알려 주지 않습니다. 관리자에게 확인하세요.
 
 ## DLPC 이용 시 지킬 것
 
@@ -53,11 +59,18 @@ claude mcp add dlpc -- uv run --directory <저장소 경로> dlpc-mcp
   서버에서 `git clone`, `huggingface-cli download`, `wget`, `gdown`으로 직접 받습니다.
 - 관리자 허용을 확인하기 전에는 `code tunnel`, reverse SSH, cloudflared 같은 외부 중계 연결을 만들지 않습니다.
 - 저장소의 파일은 손실될 수 있습니다. 코드와 결과는 Git 등에 백업합니다.
-- 토큰은 코드와 Git에 넣지 않고, 서버 터미널에서 `huggingface-cli login`으로만 넣습니다.
+- 토큰은 코드와 Git에 넣지 않습니다. 서버 기본 `HF_ENDPOINT`는 학교 mirror(`http://repo.ai.gato:8090`, 암호화 없음)라 비공개 저장소에
+  접근할 수 없고, 기본 `HF_HOME`은 `SHARED` 폴더라 거기에 로그인하면 token이 다른 사용자에게 보일 수 있습니다.
+  token이 필요하면 서버 터미널에서 직접 다음처럼 로그인하고, 비공개 저장소를 쓸 때도 같은 두 변수를 지정합니다.
+
+  ```bash
+  HF_ENDPOINT=https://huggingface.co HF_TOKEN_PATH="$HOME/.cache/huggingface/token" hf auth login
+  ```
 
 ## 확인 상태
 
 2026-12-04 기준으로 목록 조회, 코드·명령 실행, 파일 전송, 백그라운드 작업은 실제 서버에서 확인했습니다.
+2026-12-09에 사용 피드백 수정(nohup 거절, 환경 변수 정리, 폴더 자동 생성, `job_status`)도 실제 서버에서 확인했습니다.
 MCP를 통한 **서버 생성·켜기·끄기는 아직 실제 API로 시험하지 않았습니다.**
 
 ## 개발

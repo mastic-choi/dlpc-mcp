@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import dataclasses
+import datetime
 import functools
 from typing import Any, Literal
 
@@ -30,15 +31,34 @@ async def wait_ready(client, job_id: int, wait_seconds: float, ping, interval: f
         await asyncio.sleep(interval)
 
 
+def _runtime(task: dict, status: str | None) -> dict:
+    """실행이 시작된 시각과 지금까지 켜져 있던 시간. DLPC API는 최대 실행 시간이나 자동 종료 조건을 알려 주지 않는다."""
+    note = "DLPC API가 최대 실행 시간이나 자동 종료 조건을 제공하지 않아 알 수 없습니다. 관리자에게 확인하세요."
+    started = task.get("runningTime")
+    info: dict[str, Any] = {"running_since": started, "running_for_seconds": None, "limits": note}
+    if started and status == "running":
+        try:
+            began = datetime.datetime.fromisoformat(started)
+            info["running_for_seconds"] = max(0, int((datetime.datetime.now(datetime.timezone.utc) - began).total_seconds()))
+        except ValueError:
+            pass
+    return info
+
+
 RULES = """국민대학교 딥러닝 프라이빗 클라우드(DLPC)의 노트북 서버를 다룹니다.
 학교 공용 서비스이므로 다음을 지키세요.
 - 교육과 연구 목적으로만 쓰고, 계정은 본인만 씁니다.
 - 큰 파일(모델, 데이터, checkpoint)은 upload_file/download_file로 옮기지 말고 서버에서 직접 받거나 내보냅니다
   (git clone, huggingface-cli download, wget, gdown).
 - 관리자가 허용했다고 확인되기 전에는 code tunnel, reverse SSH, cloudflared 같은 외부 중계 연결을 만들지 않습니다.
-- 토큰과 비밀번호를 코드, 명령, 도구 입력, Git에 넣지 않습니다. 필요하면 사용자가 서버 터미널에서
-  직접 huggingface-cli login 하도록 안내합니다.
+- 토큰과 비밀번호를 코드, 명령, 도구 입력, Git에 넣지 않습니다.
+- Hugging Face: 서버의 기본 HF_ENDPOINT는 학교 mirror(http://repo.ai.gato:8090, 암호화 없음)라 비공개 저장소에
+  접근할 수 없고, 기본 HF_HOME은 SHARED 폴더라 거기에 로그인하면 token이 남에게 보일 수 있습니다. token이 필요하면
+  사용자가 서버 터미널에서 직접 다음처럼 로그인하게 안내하고, 이후 비공개 저장소를 쓸 때도 같은 두 변수를 지정합니다:
+  HF_ENDPOINT=https://huggingface.co HF_TOKEN_PATH="$HOME/.cache/huggingface/token" hf auth login
 - 오래 걸리는 작업은 background=true로 실행해 출력을 파일에 남기고, 중간에 끊겨도 이어서 돌 수 있게 결과를 저장합니다.
+  foreground 명령은 시간 초과나 중단 때 nohup으로 띄운 작업까지 함께 종료되므로 nohup은 거절됩니다.
+  진행 상황과 종료 여부는 job_status로 봅니다 (wait_seconds로 끝날 때까지 기다릴 수 있음).
 - 서버 저장소의 파일은 사라질 수 있으므로 코드와 결과는 Git 등에 백업합니다."""
 
 
@@ -117,6 +137,7 @@ def build_server(client_factory=DlpcClient.from_session, login=login_interactive
         job = await client().get_job(server_id)
         task = await client().get_task(job["latestTask"]) if job.get("latestTask") else {}
         return {"server": summarize(job), "task_status": task.get("status"),
+                **_runtime(task, job.get("status")),
                 "events": await client().list_events(server_id)}
 
     @tool
@@ -167,13 +188,27 @@ def build_server(client_factory=DlpcClient.from_session, login=login_interactive
     async def run_command(server_id: int, command: str, background: bool = False,
                           timeout_seconds: int = 300) -> dict[str, Any]:
         """실행 중인 서버에서 셸 명령(bash)을 실행합니다. 오래 걸리는 학습은 background=true로 실행하세요.
-        그러면 PID와 로그 파일 경로를 바로 돌려주며, 진행 상황은 로그를 읽어 확인합니다.
+        그러면 PID와 로그 파일 경로를 바로 돌려주며, 진행 상황은 job_status로 확인합니다.
         로그 마지막의 'exit code: N'이 성공 여부입니다.
+        주의: foreground 명령은 시간 초과나 중단 때 nohup/&로 띄운 하위 작업까지 모두 종료됩니다.
+        그래서 foreground의 nohup은 거절하며, 오래 걸리는 작업은 반드시 background=true를 쓰세요.
+        셸에는 MPLBACKEND=inline이 넘어가지 않습니다.
         관리자 허용 없이 code tunnel, reverse SSH, cloudflared 같은 외부 중계 연결을 만들지 마세요.
         명령에 토큰이나 비밀번호를 넣지 마세요."""
         notebook_, family = await usable(server_id)
         return dataclasses.asdict(await notebook_.run_command(
             command, background=background, framework=family, timeout=timeout_seconds))
+
+    @tool
+    async def job_status(server_id: int, log_path: str, pid: int | None = None,
+                         wait_seconds: int = 0, tail_lines: int = 30) -> dict[str, Any]:
+        """background=true로 띄운 작업의 상태를 봅니다. log_path(와 가능하면 pid)를 주면 state
+        (running/finished/dead/unknown/missing), exit_code, 로그 끝부분을 돌려줍니다.
+        finished는 로그 끝의 'exit code: N'이 보인 경우, dead는 pid가 없어졌는데 종료 기록이 없는 경우입니다.
+        wait_seconds를 주면 작업이 끝날 때까지 최대 그 시간(최대 900초)만큼 기다립니다."""
+        notebook_, family = await usable(server_id)
+        return await notebook_.job_status(log_path, pid, min(max(wait_seconds, 0), 900),
+                                          min(max(tail_lines, 1), 200), framework=family)
 
     @tool
     async def list_files(server_id: int, path: str = "") -> dict[str, Any]:
@@ -184,7 +219,8 @@ def build_server(client_factory=DlpcClient.from_session, login=login_interactive
     @tool
     async def upload_file(server_id: int, local_path: str, remote_path: str,
                           overwrite: bool = False) -> dict[str, Any]:
-        """내 컴퓨터의 파일(절대 경로)을 서버로 올립니다 (최대 10MB). overwrite=false면 기존 파일을 덮어쓰지 않습니다.
+        """내 컴퓨터의 파일(절대 경로)을 서버로 올립니다 (최대 10MB). 없는 상위 폴더는 자동으로 만듭니다.
+        overwrite=false면 기존 파일을 덮어쓰지 않습니다.
         큰 파일은 run_command로 서버에서 직접 받으세요."""
         notebook_, _ = await usable(server_id)
         return await notebook_.upload(local_path, remote_path, overwrite)
